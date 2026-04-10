@@ -1,0 +1,468 @@
+<!DOCTYPE html>
+<html lang="sv">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Flyttportalen – Mårtenskolan mot Tunaskolan</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, collection, addDoc, onSnapshot, deleteDoc, doc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        const firebaseConfig = JSON.parse(__firebase_config);
+        const app = initializeApp(firebaseConfig);
+        const auth = getAuth(app);
+        const db = getFirestore(app);
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'martenskolan-flytt-2026';
+
+        let inventory = [];
+        let currentUser = null;
+        
+        const defaultSheetUrl = 'https://script.google.com/macros/s/AKfycbyh-lKl84SN7uiYCbwbvXUXc3vGoVdcEeCuiz2l9n9-mHVTuWboEO4Wjmf7unhSHjtz2Q/exec';
+        let googleSheetsUrl = localStorage.getItem('googleSheetsWebhookUrl') || defaultSheetUrl;
+
+        // Tvinga webbläsaren att byta till den nya länken om den minns den gamla felaktiga
+        if (googleSheetsUrl.includes('AKfycbzXQIgcmFwxVx22fSU8YjnmJcjnyQUIKDbpBNeE7CXdtEbmx6F8-QBhfm5w9h8xSmbL')) {
+            googleSheetsUrl = defaultSheetUrl;
+            localStorage.setItem('googleSheetsWebhookUrl', googleSheetsUrl);
+        }
+
+        const initAuth = async () => {
+            if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                await signInWithCustomToken(auth, __initial_auth_token);
+            } else {
+                await signInAnonymously(auth);
+            }
+        };
+
+        onAuthStateChanged(auth, (user) => {
+            currentUser = user;
+            if (user) { 
+                setupRealtimeUpdates(); 
+            }
+        });
+
+        initAuth();
+
+        const inventoryCol = collection(db, 'artifacts', appId, 'public', 'data', 'inventory');
+
+        function setupRealtimeUpdates() {
+            onSnapshot(inventoryCol, (snapshot) => {
+                inventory = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                inventory.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+                renderInventory();
+                updateSummaryChart();
+            }, (error) => {
+                console.error(error);
+            });
+        }
+
+        async function addItem(item) {
+            if (!currentUser) return;
+            try {
+                await addDoc(inventoryCol, {
+                    ...item,
+                    timestamp: Date.now(),
+                    createdBy: currentUser.uid
+                });
+                
+                if (googleSheetsUrl) {
+                    sendToGoogleSheets(item);
+                } else {
+                    showToast("Föremål sparat lokalt i portalen.");
+                }
+            } catch (e) { 
+                console.error(e);
+                showToast("Ett fel uppstod vid sparande.");
+            }
+        }
+
+        async function removeItem(id) {
+            if (!currentUser) return;
+            try { 
+                await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'inventory', id)); 
+                showToast("Föremål borttaget.");
+            } catch (e) { 
+                console.error(e); 
+            }
+        }
+
+        async function sendToGoogleSheets(item) {
+            try {
+                await fetch(googleSheetsUrl, {
+                    method: 'POST',
+                    mode: 'no-cors',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(item)
+                });
+                showToast("Sparat och synkat till Google Kalkylark!");
+            } catch (e) {
+                console.error(e);
+                showToast("Sparat, men kunde inte nå Google Kalkylark.");
+            }
+        }
+
+        function showToast(msg) {
+            const toast = document.getElementById('toast');
+            toast.textContent = msg;
+            toast.classList.remove('hidden');
+            setTimeout(() => toast.classList.add('hidden'), 4000);
+        }
+
+        window.addEventListener('DOMContentLoaded', () => {
+            const inventoryForm = document.getElementById('inventory-form');
+            const exportBtn = document.getElementById('export-btn');
+            const saveSettingsBtn = document.getElementById('save-settings');
+            const sheetUrlInput = document.getElementById('sheet-url');
+            const targetRoomContainer = document.getElementById('target-room-container');
+            const targetRoomInput = document.getElementById('inv-target-room');
+            const statusRadios = document.querySelectorAll('input[name="inv-status"]');
+
+            sheetUrlInput.value = googleSheetsUrl;
+
+            statusRadios.forEach(radio => {
+                radio.addEventListener('change', () => {
+                    if (radio.value === 'move') {
+                        targetRoomContainer.classList.remove('hidden');
+                        targetRoomInput.required = true;
+                    } else {
+                        targetRoomContainer.classList.add('hidden');
+                        targetRoomInput.required = false;
+                        targetRoomInput.value = '';
+                    }
+                });
+            });
+
+            inventoryForm.addEventListener('submit', async (e) => {
+                e.preventDefault();
+                const status = document.querySelector('input[name="inv-status"]:checked').value;
+                const newItem = {
+                    name: document.getElementById('inv-item').value,
+                    count: parseInt(document.getElementById('inv-count').value),
+                    room: document.getElementById('inv-room').value,
+                    responsible: document.getElementById('inv-responsible').value,
+                    targetRoom: status === 'move' ? targetRoomInput.value : '',
+                    condition: document.getElementById('inv-condition').value,
+                    status: status
+                };
+                
+                const submitBtn = inventoryForm.querySelector('button[type="submit"]');
+                const originalText = submitBtn.innerHTML;
+                submitBtn.disabled = true;
+                submitBtn.innerHTML = "Sparar...";
+                
+                await addItem(newItem);
+                
+                // Återställ inte rum och ansvarig, bara föremål och antal för att underlätta massregistrering
+                document.getElementById('inv-item').value = '';
+                document.getElementById('inv-count').value = '1';
+                // inventoryForm.reset(); <- Ersatt med specifik nollställning
+                
+                targetRoomContainer.classList.remove('hidden'); 
+                targetRoomInput.required = true;
+                document.querySelector('input[value="move"]').checked = true; // Sätt "Flytta" som standard igen
+                
+                submitBtn.disabled = false;
+                submitBtn.innerHTML = originalText;
+            });
+
+            saveSettingsBtn.addEventListener('click', () => {
+                googleSheetsUrl = sheetUrlInput.value;
+                localStorage.setItem('googleSheetsWebhookUrl', googleSheetsUrl);
+                showToast("Synk-länk uppdaterad!");
+            });
+
+            exportBtn.addEventListener('click', () => {
+                const headers = ["Ansvarig", "Föremål", "Från Rum", "Antal", "Skick", "Beslut", "Till Rum (Tunaskolan)"];
+                const rows = inventory.map(item => [
+                    `"${item.responsible || ''}"`,
+                    `"${item.name}"`, 
+                    `"${item.room}"`, 
+                    item.count, 
+                    `"${item.condition}"`, 
+                    `"${translateStatus(item.status)}"`,
+                    `"${item.targetRoom || ''}"`
+                ]);
+                const csvContent = "\uFEFF" + [headers, ...rows].map(e => e.join(",")).join("\n");
+                const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+                const link = document.createElement("a");
+                link.href = URL.createObjectURL(blob);
+                link.download = `inventering_martenskolan_${new Date().toISOString().slice(0,10)}.csv`;
+                link.click();
+            });
+
+            window.removeItem = removeItem;
+        });
+
+        function renderInventory() {
+            const list = document.getElementById('inventory-list');
+            const empty = document.getElementById('empty-state');
+            
+            if (inventory.length === 0) { 
+                empty.classList.remove('hidden'); 
+                list.innerHTML = ''; 
+                return; 
+            }
+            
+            empty.classList.add('hidden');
+            list.innerHTML = inventory.map(item => `
+                <tr class="hover:bg-stone-50 border-l-4 ${getStatusColor(item.status)} border-b border-stone-100">
+                    <td class="px-6 py-4">
+                        <div class="font-bold text-stone-800">${item.name}</div>
+                        ${item.status === 'move' && item.targetRoom ? `<div class="text-[11px] text-teal-700 font-extrabold uppercase tracking-tight mt-1">&#10140; Till: ${item.targetRoom}</div>` : ''}
+                    </td>
+                    <td class="px-6 py-4">
+                        <div class="text-stone-600 font-medium">${item.room}</div>
+                        <div class="text-[10px] text-stone-400 font-bold uppercase mt-1">Ansvarig: ${item.responsible || 'Okänd'}</div>
+                    </td>
+                    <td class="px-6 py-4 text-sm">${item.count} st<br><span class="text-[10px] text-stone-400 uppercase">${item.condition}</span></td>
+                    <td class="px-6 py-4">
+                        <span class="px-3 py-1.5 rounded-md text-[10px] font-bold uppercase ${getStatusTag(item.status)} shadow-sm">
+                            ${translateStatus(item.status)}
+                        </span>
+                    </td>
+                    <td class="px-6 py-4 text-right">
+                        <button onclick="removeItem('${item.id}')" class="text-stone-300 hover:text-red-600 transition-colors text-2xl font-light" title="Ta bort">
+                            &times;
+                        </button>
+                    </td>
+                </tr>
+            `).join('');
+        }
+
+        function getStatusColor(s) { return s==='move'?'border-green-500':s==='donate'?'border-yellow-400':'border-red-500'; }
+        function getStatusTag(s) { return s==='move'?'bg-green-100 text-green-800':s==='donate'?'bg-yellow-100 text-yellow-800':'bg-red-100 text-red-800'; }
+        function translateStatus(s) { return s==='move'?'FLYTTA':s==='donate'?'SKÄNKA':'SLÄNGA'; }
+
+        let distChart;
+        function updateSummaryChart() {
+            const ctx = document.getElementById('distributionChart');
+            if (!ctx) return;
+            const c = { move: 0, donate: 0, trash: 0 };
+            inventory.forEach(i => c[i.status] += (i.count || 1));
+            
+            const chartData = {
+                labels: ['Flytta', 'Skänka', 'Slänga'],
+                datasets: [{
+                    data: [c.move, c.donate, c.trash],
+                    backgroundColor: ['#22c55e', '#facc15', '#ef4444'],
+                    borderWidth: 2,
+                    borderColor: '#ffffff'
+                }]
+            };
+
+            if (!distChart) {
+                distChart = new Chart(ctx.getContext('2d'), {
+                    type: 'doughnut',
+                    data: chartData,
+                    options: { 
+                        responsive: true, 
+                        maintainAspectRatio: false,
+                        plugins: { legend: { position: 'bottom', labels: { padding: 20, font: { family: "'Segoe UI', sans-serif" } } } },
+                        cutout: '65%',
+                        animation: { animateScale: true }
+                    }
+                });
+            } else {
+                distChart.data.datasets[0].data = [c.move, c.donate, c.trash];
+                distChart.update();
+            }
+        }
+    </script>
+    <style>
+        body { font-family: 'Segoe UI', system-ui, sans-serif; }
+        .nav-link:hover { color: #0f766e; }
+        input[type="number"]::-webkit-inner-spin-button, input[type="number"]::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
+        @keyframes slideUp { from { bottom: -50px; opacity: 0; } to { bottom: 32px; opacity: 1; } }
+        .toast-animate { animation: slideUp 0.3s ease-out forwards; }
+        .chart-container { position: relative; width: 100%; max-width: 400px; margin-left: auto; margin-right: auto; height: 300px; max-height: 400px; }
+        @media (min-width: 768px) { .chart-container { height: 320px; } }
+    </style>
+</head>
+<body class="bg-stone-50 text-stone-800 antialiased pb-24">
+
+    <nav class="fixed top-0 w-full bg-white shadow-sm z-50 border-b border-stone-200">
+        <div class="max-w-6xl mx-auto px-4 h-16 flex justify-between items-center">
+            <div class="flex items-center space-x-3">
+                <div class="w-8 h-8 bg-teal-700 rounded-lg flex items-center justify-center text-white font-bold shadow-sm">M</div>
+                <span class="text-lg font-extrabold text-stone-800 tracking-tight hidden sm:inline">Flyttportalen</span>
+            </div>
+            <div class="flex space-x-6">
+                <a href="#intro" class="text-stone-500 hover:text-teal-700 text-sm font-semibold nav-link transition-colors">Start</a>
+                <a href="#inventering" class="text-stone-500 hover:text-teal-700 text-sm font-semibold nav-link transition-colors">Inventering</a>
+                <a href="#settings" class="text-stone-500 hover:text-teal-700 text-sm font-semibold nav-link transition-colors">Inställningar</a>
+            </div>
+        </div>
+    </nav>
+
+    <main class="pt-24 px-4 max-w-6xl mx-auto space-y-12">
+        
+        <div id="toast" class="fixed bottom-8 left-1/2 transform -translate-x-1/2 bg-teal-800 text-white px-8 py-4 rounded-full shadow-2xl hidden z-50 font-bold text-sm tracking-wide toast-animate"></div>
+
+        <section id="intro" class="scroll-mt-24">
+            <div class="bg-white rounded-3xl shadow-sm p-8 md:p-12 border border-stone-200 relative overflow-hidden">
+                <div class="relative z-10">
+                    <div class="inline-block px-4 py-1.5 bg-teal-100 text-teal-800 text-xs font-black rounded-full mb-6 uppercase tracking-widest border border-teal-200">Aktiv Fas: April 2026</div>
+                    <h1 class="text-3xl md:text-5xl font-black text-stone-900 mb-6 tracking-tight leading-tight">
+                        Slutinventering Mårtenskolan
+                    </h1>
+                    <p class="text-lg text-stone-600 mb-6 max-w-3xl leading-relaxed">
+                        Denna arbetsyta är till för att vi gemensamt ska registrera, besluta om och organisera all utrustning inför flytten till Tunaskolan i maj. Allt du registrerar här sparas automatiskt i vår gemensamma databas och kalkylark.
+                    </p>
+                    <div class="bg-stone-50 border border-stone-200 rounded-2xl p-6">
+                        <h2 class="text-lg font-bold text-stone-800 mb-2">Instruktioner för formuläret</h2>
+                        <ul class="list-disc list-inside text-stone-600 space-y-1 text-sm">
+                            <li><strong>Flytta:</strong> Ange noggrant vilket rum på Tunaskolan föremålet ska levereras till. Föremålet ska märkas med Grön prick.</li>
+                            <li><strong>Skänka/Slänga:</strong> Föremålet ställs åt sidan i väntan på bortforsling av vaktmästare. Märks med Gul respektive Röd prick.</li>
+                        </ul>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <section id="inventering" class="grid grid-cols-1 lg:grid-cols-3 gap-8 scroll-mt-24">
+            
+            <div class="lg:col-span-1">
+                <div class="bg-white p-8 rounded-3xl shadow-sm border border-stone-200 sticky top-24">
+                    <div class="mb-6 border-b border-stone-100 pb-4">
+                        <h3 class="text-2xl font-black text-stone-900 tracking-tight">Registrera Föremål</h3>
+                        <p class="text-stone-500 text-xs mt-1 font-medium">Lägg till objekt i den gemensamma listan.</p>
+                    </div>
+
+                    <form id="inventory-form" class="space-y-5">
+                        
+                        <div class="bg-stone-50 p-5 rounded-2xl border border-stone-100 space-y-4">
+                            <div>
+                                <label class="block text-[10px] font-bold text-stone-500 mb-1.5 uppercase tracking-widest">Vad är det för föremål?</label>
+                                <input type="text" id="inv-item" required placeholder="t.ex. Elevbänk, Vitrinskåp" class="w-full border border-stone-300 rounded-xl p-3 focus:ring-2 focus:ring-teal-500 outline-none transition-all bg-white">
+                            </div>
+                            
+                            <div class="grid grid-cols-2 gap-4">
+                                <div>
+                                    <label class="block text-[10px] font-bold text-stone-500 mb-1.5 uppercase tracking-widest">Från Rum</label>
+                                    <input type="text" id="inv-room" required placeholder="t.ex. Sal 4" class="w-full border border-stone-300 rounded-xl p-3 focus:ring-2 focus:ring-teal-500 outline-none bg-white">
+                                </div>
+                                <div>
+                                    <label class="block text-[10px] font-bold text-stone-500 mb-1.5 uppercase tracking-widest">Ansvarig</label>
+                                    <input type="text" id="inv-responsible" required placeholder="Ditt namn" class="w-full border border-stone-300 rounded-xl p-3 focus:ring-2 focus:ring-teal-500 outline-none bg-white">
+                                </div>
+                            </div>
+
+                            <div class="grid grid-cols-2 gap-4">
+                                <div>
+                                    <label class="block text-[10px] font-bold text-stone-500 mb-1.5 uppercase tracking-widest">Antal</label>
+                                    <input type="number" id="inv-count" required min="1" value="1" class="w-full border border-stone-300 rounded-xl p-3 focus:ring-2 focus:ring-teal-500 outline-none font-bold bg-white">
+                                </div>
+                                <div>
+                                    <label class="block text-[10px] font-bold text-stone-500 mb-1.5 uppercase tracking-widest">Skick</label>
+                                    <select id="inv-condition" class="w-full border border-stone-300 rounded-xl p-3 bg-white appearance-none outline-none focus:ring-2 focus:ring-teal-500 transition-all font-medium">
+                                        <option value="Bra">Gott skick / Nyskick</option>
+                                        <option value="Slitet">Slitet men helt</option>
+                                        <option value="Trasigt">Trasigt / Defekt</option>
+                                    </select>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div>
+                            <label class="block text-[10px] font-bold text-stone-800 mb-2 uppercase tracking-widest text-center mt-2">Vad är beslutet?</label>
+                            <div class="grid grid-cols-3 gap-2">
+                                <label class="cursor-pointer">
+                                    <input type="radio" name="inv-status" value="move" checked class="hidden peer">
+                                    <div class="text-center py-3 rounded-xl border-2 border-stone-200 peer-checked:border-green-500 peer-checked:bg-green-50 transition-all font-bold text-[10px] text-stone-400 peer-checked:text-green-700 uppercase">Flytta</div>
+                                </label>
+                                <label class="cursor-pointer">
+                                    <input type="radio" name="inv-status" value="donate" class="hidden peer">
+                                    <div class="text-center py-3 rounded-xl border-2 border-stone-200 peer-checked:border-yellow-400 peer-checked:bg-yellow-50 transition-all font-bold text-[10px] text-stone-400 peer-checked:text-yellow-700 uppercase">Skänka</div>
+                                </label>
+                                <label class="cursor-pointer">
+                                    <input type="radio" name="inv-status" value="trash" class="hidden peer">
+                                    <div class="text-center py-3 rounded-xl border-2 border-stone-200 peer-checked:border-red-500 peer-checked:bg-red-50 transition-all font-bold text-[10px] text-stone-400 peer-checked:text-red-700 uppercase">Slänga</div>
+                                </label>
+                            </div>
+                        </div>
+
+                        <div id="target-room-container" class="animate-in fade-in duration-300 p-5 bg-teal-50 border border-teal-200 rounded-2xl">
+                            <label class="block text-[10px] font-bold text-teal-800 mb-2 uppercase tracking-widest">
+                                &#10140; Till vilket rum på Tunaskolan?
+                            </label>
+                            <input type="text" id="inv-target-room" required placeholder="t.ex. Biblioteket eller A12" class="w-full border border-teal-300 bg-white rounded-xl p-3 focus:ring-2 focus:ring-teal-600 outline-none text-teal-900 placeholder-teal-300 font-bold shadow-sm">
+                        </div>
+
+                        <button type="submit" class="w-full bg-stone-900 hover:bg-black text-white font-bold py-4 rounded-2xl shadow-lg transition-transform active:scale-[0.98] mt-4 uppercase tracking-wider text-sm">
+                            Spara i listan
+                        </button>
+                    </form>
+                </div>
+            </div>
+
+            <div class="lg:col-span-2 space-y-6">
+                
+                <div class="flex flex-col sm:flex-row justify-between items-start sm:items-center px-2 mb-2 gap-4">
+                    <div>
+                        <h2 class="text-3xl font-black text-stone-900 tracking-tight">Inventeringsdatabas</h2>
+                        <p class="text-sm text-stone-500 font-medium mt-1">Uppdateras live över nätverket.</p>
+                    </div>
+                    <button id="export-btn" class="bg-white border border-stone-300 text-xs font-bold text-stone-700 hover:bg-stone-100 px-5 py-2.5 rounded-xl uppercase tracking-widest transition-colors shadow-sm">
+                        &#8595; Ladda ner CSV
+                    </button>
+                </div>
+                
+                <div class="bg-white rounded-3xl shadow-sm border border-stone-200 overflow-hidden">
+                    <div class="overflow-x-auto">
+                        <table class="w-full text-left">
+                            <thead class="bg-stone-100 border-b border-stone-200">
+                                <tr>
+                                    <th class="px-6 py-5 text-[10px] font-extrabold text-stone-600 uppercase tracking-widest">Föremål</th>
+                                    <th class="px-6 py-5 text-[10px] font-extrabold text-stone-600 uppercase tracking-widest">Från Rum</th>
+                                    <th class="px-6 py-5 text-[10px] font-extrabold text-stone-600 uppercase tracking-widest">Detaljer</th>
+                                    <th class="px-6 py-5 text-[10px] font-extrabold text-stone-600 uppercase tracking-widest">Status</th>
+                                    <th class="w-12"></th>
+                                </tr>
+                            </thead>
+                            <tbody id="inventory-list" class="divide-y divide-stone-100 text-stone-700">
+                            </tbody>
+                        </table>
+                    </div>
+                    <div id="empty-state" class="p-24 flex flex-col items-center justify-center text-stone-400">
+                        <div class="text-4xl mb-4 opacity-50">&#128226;</div>
+                        <p class="italic font-medium">Listan är tom. Börja registrera föremål.</p>
+                    </div>
+                </div>
+                
+                <div class="bg-white p-10 rounded-3xl border border-stone-200 shadow-sm flex flex-col items-center">
+                    <div class="w-full flex justify-between items-center mb-6">
+                        <h3 class="text-xs font-bold text-stone-500 uppercase tracking-widest">Gemensam Beslutsfördelning</h3>
+                    </div>
+                    <div class="chart-container">
+                        <canvas id="distributionChart"></canvas>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <section id="settings" class="bg-stone-200/50 p-8 md:p-12 rounded-[2rem] border border-stone-200 mt-16 scroll-mt-24">
+            <div class="max-w-3xl mx-auto">
+                <div class="mb-6">
+                    <h2 class="text-2xl font-black text-stone-900 tracking-tight mb-2">Databas & Synk</h2>
+                    <p class="text-sm text-stone-600 leading-relaxed font-medium">
+                        Portalen skickar kopior av all data till skolans övergripande Google Kalkylark. Kalkylarkets mottagar-URL är förinställd nedan.
+                    </p>
+                </div>
+                <div class="flex flex-col sm:flex-row gap-4">
+                    <input type="text" id="sheet-url" class="flex-1 border border-stone-300 bg-white rounded-xl p-4 text-xs font-mono shadow-inner outline-none focus:border-stone-500">
+                    <button id="save-settings" class="bg-stone-800 hover:bg-black text-white px-8 py-4 rounded-xl font-bold transition-colors text-sm shadow-md">Spara inställning</button>
+                </div>
+            </div>
+        </section>
+
+    </main>
+    
+    <footer class="text-center py-12 text-stone-400 text-[10px] font-bold uppercase tracking-[0.2em] border-t border-stone-200 mt-16 bg-white">
+        Mårtenskolan 2026 &bull; Inventering till Tunaskolan
+    </footer>
+
+</body>
+</html>
